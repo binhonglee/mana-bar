@@ -47,7 +47,7 @@ Enable or disable individual services, adjust polling intervals, pick your displ
 | Service | Auth | How it works |
 |---------|------|--------------|
 | **Antigravity** | `~/.antigravity_cockpit/credentials.json` or cached local quota data | Reads cached quota files when available, otherwise queries Google quota endpoints directly |
-| **Claude Code** | Anthropic OAuth (keychain / `.credentials.json`) | Reads 5-hour and 7-day utilization from the Anthropic usage API |
+| **Claude Code** | Anthropic OAuth (keychain, including overflow items / `.credentials.json`, honors `CLAUDE_CONFIG_DIR`) | Reads 5-hour, weekly, Sonnet-only and per-model weekly utilization from the Anthropic usage API |
 | **Codex** | `~/.codex/auth.json` or OS keychain | Spawns `codex app-server` and queries rate limits via JSON-RPC |
 | **Copilot CLI** | `~/.copilot/config.json` plus OS keychain / SecretStorage / `hosts.json` | Reads usage from GitHub Copilot's entitlement API |
 | **Cursor** | Cursor editor auth DB (`state.vscdb`), `cursor-agent` CLI token (OS keychain), or `MANA_BAR_CURSOR_ACCESS_TOKEN` | Calls Cursor dashboard APIs to show monthly spend plus Auto + Composer / API split usage when available |

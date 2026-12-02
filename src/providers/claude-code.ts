@@ -2,6 +2,7 @@ import { UsageProvider } from './base';
 import { ServiceHealth, UsageData } from '../types';
 import { fileExists, readJsonFile, joinPath, getHomeDir } from '../utils';
 import * as https from 'https';
+import { createDecipheriv, createHash } from 'crypto';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { AnthropicUsageResponse, parseClaudeUsageResponse } from './claude-code-parse';
@@ -11,7 +12,7 @@ import { debugLog } from '../logger';
 const execAsync = promisify(exec);
 
 /**
- * Credentials structure from ~/.claude/.credentials.json
+ * Credentials structure from ~/.claude/.credentials.json or the macOS keychain
  */
 interface ClaudeCredentials {
 	claudeAiOauth?: {
@@ -19,6 +20,59 @@ interface ClaudeCredentials {
 		refreshToken: string;
 		expiresAt: number;
 	};
+	organizationUuid?: string;
+	/**
+	 * Newer Claude Code builds move part of a keychain item that grew too large
+	 * into an AES-256-GCM encrypted `<service>-overflow-<slot>` item and leave
+	 * this pointer (with the base64 key) in the main item.
+	 */
+	keychainOverflow?: {
+		slot: string;
+		key: string;
+		login?: string;
+		organizationUuid?: string;
+	};
+}
+
+const KEYCHAIN_OVERFLOW_SLOTS = ['a', 'b'];
+const OVERFLOW_IV_BYTES = 12;
+const OVERFLOW_TAG_BYTES = 16;
+
+/**
+ * Decrypt a keychain overflow payload: base64(iv[12] | ciphertext | authTag[16]).
+ */
+export function decryptKeychainOverflow(base64Key: string, payload: string): ClaudeCredentials | null {
+	try {
+		const data = Buffer.from(payload.trim(), 'base64');
+		if (data.length <= OVERFLOW_IV_BYTES + OVERFLOW_TAG_BYTES) return null;
+		const decipher = createDecipheriv(
+			'aes-256-gcm',
+			Buffer.from(base64Key, 'base64'),
+			data.subarray(0, OVERFLOW_IV_BYTES),
+			{ authTagLength: OVERFLOW_TAG_BYTES }
+		);
+		decipher.setAuthTag(data.subarray(-OVERFLOW_TAG_BYTES));
+		const plaintext = decipher.update(data.subarray(OVERFLOW_IV_BYTES, -OVERFLOW_TAG_BYTES), undefined, 'utf8') + decipher.final('utf8');
+		return JSON.parse(plaintext) as ClaudeCredentials;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Keychain service name Claude Code stores its credentials under. A custom
+ * CLAUDE_CONFIG_DIR adds a short hash of that directory as a suffix.
+ */
+export function getClaudeKeychainService(env: NodeJS.ProcessEnv, configDir: string): string {
+	const secureStorageDir = env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+	const noSuffix = secureStorageDir !== undefined ? !secureStorageDir : !env.CLAUDE_CONFIG_DIR;
+	if (noSuffix) return 'Claude Code-credentials';
+	const hashSource = (secureStorageDir ?? configDir).normalize('NFC');
+	return `Claude Code-credentials-${createHash('sha256').update(hashSource).digest('hex').substring(0, 8)}`;
+}
+
+function quoteShellArg(value: string): string {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 interface ClaudeHttpResponse {
@@ -30,6 +84,7 @@ export interface ClaudeCodeProviderDeps {
 	now?: () => number;
 	platform?: NodeJS.Platform;
 	homeDir?: string;
+	env?: NodeJS.ProcessEnv;
 	fileExists?: (filePath: string) => Promise<boolean>;
 	readJsonFile?: <T>(filePath: string) => Promise<T | null>;
 	exec?: (command: string) => Promise<{ stdout: string; stderr?: string }>;
@@ -82,6 +137,7 @@ export class ClaudeCodeProvider extends UsageProvider {
 	private readonly CACHE_TTL = 180 * 1000; // 3 minutes
 	private readonly claudeDir: string;
 	private readonly credentialsFile: string;
+	private readonly keychainService: string;
 	private readonly deps: Required<ClaudeCodeProviderDeps>;
 
 	private cachedData: UsageData | null = null;
@@ -95,13 +151,15 @@ export class ClaudeCodeProvider extends UsageProvider {
 			now: deps.now ?? Date.now,
 			platform: deps.platform ?? process.platform,
 			homeDir: deps.homeDir ?? getHomeDir(),
+			env: deps.env ?? process.env,
 			fileExists: deps.fileExists ?? fileExists,
 			readJsonFile: deps.readJsonFile ?? readJsonFile,
 			exec: deps.exec ?? execAsync,
 			request: deps.request ?? defaultClaudeRequest,
 		};
-		this.claudeDir = joinPath(this.deps.homeDir, '.claude');
+		this.claudeDir = (this.deps.env.CLAUDE_CONFIG_DIR || joinPath(this.deps.homeDir, '.claude')).normalize('NFC');
 		this.credentialsFile = joinPath(this.claudeDir, '.credentials.json');
+		this.keychainService = getClaudeKeychainService(this.deps.env, this.claudeDir);
 	}
 
 	getServiceName(): string {
@@ -176,22 +234,59 @@ export class ClaudeCodeProvider extends UsageProvider {
 	private async getAuthToken(): Promise<string | null> {
 		// Try macOS keychain first
 		if (this.deps.platform === 'darwin') {
-			try {
-				const { stdout } = await this.deps.exec(
-					'security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null'
-				);
-				const keychainData = JSON.parse(stdout.trim());
-				if (keychainData?.claudeAiOauth?.accessToken) {
-					return keychainData.claudeAiOauth.accessToken;
-				}
-			} catch {
-				// Fall through to file-based credentials
+			const token = await this.getKeychainToken();
+			if (token) {
+				return token;
 			}
 		}
 
 		// Try .credentials.json
 		const credentials = await this.deps.readJsonFile<ClaudeCredentials>(this.credentialsFile);
 		return credentials?.claudeAiOauth?.accessToken || null;
+	}
+
+	private async readKeychainItem(service: string): Promise<string | null> {
+		try {
+			const { stdout } = await this.deps.exec(
+				`security find-generic-password -s ${quoteShellArg(service)} -w 2>/dev/null`
+			);
+			return stdout.trim() || null;
+		} catch {
+			return null;
+		}
+	}
+
+	private async getKeychainToken(): Promise<string | null> {
+		const raw = await this.readKeychainItem(this.keychainService);
+		if (!raw) return null;
+
+		let main: ClaudeCredentials;
+		try {
+			main = JSON.parse(raw) as ClaudeCredentials;
+		} catch {
+			return null;
+		}
+		if (main?.claudeAiOauth?.accessToken) {
+			return main.claudeAiOauth.accessToken;
+		}
+
+		// The login may have been moved into the encrypted overflow item.
+		const pointer = main?.keychainOverflow;
+		if (!pointer || !KEYCHAIN_OVERFLOW_SLOTS.includes(pointer.slot) || typeof pointer.key !== 'string') {
+			return null;
+		}
+		// Same guard Claude Code uses: only trust an overflowed login that belongs
+		// to the organization the main item is signed in to.
+		if (pointer.login === undefined || pointer.organizationUuid !== main.organizationUuid) {
+			debugLog('[ClaudeCode] Keychain overflow does not match the current login, ignoring');
+			return null;
+		}
+
+		const payload = await this.readKeychainItem(`${this.keychainService}-overflow-${pointer.slot}`);
+		if (!payload) return null;
+		const overflow = decryptKeychainOverflow(pointer.key, payload);
+		debugLog('[ClaudeCode] Keychain overflow', overflow ? 'decrypted' : 'could not be decrypted');
+		return overflow?.claudeAiOauth?.accessToken || null;
 	}
 
 	/**

@@ -1,5 +1,6 @@
+import { createCipheriv, randomBytes } from 'crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { ClaudeCodeProvider } from '../../src/providers/claude-code';
+import { ClaudeCodeProvider, decryptKeychainOverflow, getClaudeKeychainService } from '../../src/providers/claude-code';
 import { FixedClock } from '../support/provider-test-utils';
 
 const SUCCESS_RESPONSE = {
@@ -158,5 +159,114 @@ describe('ClaudeCodeProvider', () => {
 		const second = await provider.getUsage();
 
 		expect(second).toEqual(first);
+	});
+
+	describe('keychain overflow', () => {
+		function encryptOverflow(key: Buffer, value: unknown): string {
+			const iv = randomBytes(12);
+			const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+			const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+			return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]).toString('base64');
+		}
+
+		function makeProvider(items: Record<string, string>, request: ReturnType<typeof vi.fn>) {
+			const commands: string[] = [];
+			const provider = new ClaudeCodeProvider({
+				platform: 'darwin',
+				homeDir: '/Users/test',
+				env: {},
+				fileExists: async () => true,
+				exec: async (command: string) => {
+					commands.push(command);
+					const service = /-s '([^']+)'/.exec(command)?.[1] ?? '';
+					if (!(service in items)) throw new Error('not found');
+					return { stdout: `${items[service]}\n` };
+				},
+				readJsonFile: async () => null,
+				request,
+			});
+			return { provider, commands };
+		}
+
+		it('reads the login from the encrypted overflow item when the main item points to it', async () => {
+			const key = randomBytes(32);
+			const request = vi.fn(async () => ({ statusCode: 200, body: JSON.stringify(SUCCESS_RESPONSE) }));
+			const { provider, commands } = makeProvider({
+				'Claude Code-credentials': JSON.stringify({
+					mcpOAuth: { big: { accessToken: 'x' } },
+					keychainOverflow: { slot: 'b', key: key.toString('base64'), login: 'abc123' },
+				}),
+				'Claude Code-credentials-overflow-b': encryptOverflow(key, {
+					claudeAiOauth: { accessToken: 'overflow-token', refreshToken: 'r', expiresAt: 0 },
+				}),
+			}, request);
+
+			await expect(provider.isAvailable()).resolves.toBe(true);
+			await provider.getUsage();
+
+			expect(commands).toContain(`security find-generic-password -s 'Claude Code-credentials-overflow-b' -w 2>/dev/null`);
+			expect(request).toHaveBeenCalledWith(expect.objectContaining({
+				headers: expect.objectContaining({ Authorization: 'Bearer overflow-token' }),
+			}));
+		});
+
+		it('ignores an overflow login that belongs to another organization', async () => {
+			const key = randomBytes(32);
+			const request = vi.fn();
+			const { provider } = makeProvider({
+				'Claude Code-credentials': JSON.stringify({
+					organizationUuid: 'org-current',
+					keychainOverflow: { slot: 'a', key: key.toString('base64'), login: 'abc', organizationUuid: 'org-old' },
+				}),
+				'Claude Code-credentials-overflow-a': encryptOverflow(key, {
+					claudeAiOauth: { accessToken: 'stale-token', refreshToken: 'r', expiresAt: 0 },
+				}),
+			}, request);
+
+			await expect(provider.isAvailable()).resolves.toBe(false);
+			expect(request).not.toHaveBeenCalled();
+		});
+
+		it('returns null for payloads that fail authentication', () => {
+			const key = randomBytes(32);
+			const payload = Buffer.from(encryptOverflow(key, { claudeAiOauth: { accessToken: 't' } }), 'base64');
+			payload[payload.length - 1] ^= 0xff;
+
+			expect(decryptKeychainOverflow(key.toString('base64'), payload.toString('base64'))).toBeNull();
+			expect(decryptKeychainOverflow(key.toString('base64'), 'AAAA')).toBeNull();
+			expect(decryptKeychainOverflow(randomBytes(32).toString('base64'), encryptOverflow(key, {}))).toBeNull();
+		});
+	});
+
+	describe('CLAUDE_CONFIG_DIR', () => {
+		it('uses the default keychain service without a custom config dir', () => {
+			expect(getClaudeKeychainService({}, '/Users/test/.claude')).toBe('Claude Code-credentials');
+			expect(getClaudeKeychainService({ CLAUDE_SECURESTORAGE_CONFIG_DIR: '' }, '/custom')).toBe('Claude Code-credentials');
+		});
+
+		it('suffixes the keychain service with a hash of the config dir', () => {
+			// sha256('/custom/claude').slice(0, 8)
+			expect(getClaudeKeychainService({ CLAUDE_CONFIG_DIR: '/custom/claude' }, '/custom/claude')).toBe('Claude Code-credentials-7427f042');
+		});
+
+		it('reads credentials from the custom config dir', async () => {
+			const readJsonFile = vi.fn(async () => ({ claudeAiOauth: { accessToken: 'custom-token', refreshToken: 'r', expiresAt: 0 } }));
+			const fileExists = vi.fn(async () => true);
+			const request = vi.fn(async () => ({ statusCode: 200, body: JSON.stringify(SUCCESS_RESPONSE) }));
+			const provider = new ClaudeCodeProvider({
+				platform: 'linux',
+				homeDir: '/home/test',
+				env: { CLAUDE_CONFIG_DIR: '/custom/claude' },
+				fileExists,
+				readJsonFile,
+				request,
+			});
+
+			await provider.getUsage();
+			await provider.isAvailable();
+
+			expect(readJsonFile).toHaveBeenCalledWith(expect.stringMatching(/^[\\/]custom[\\/]claude[\\/]\.credentials\.json$/));
+			expect(fileExists).toHaveBeenCalledWith('/custom/claude');
+		});
 	});
 });
